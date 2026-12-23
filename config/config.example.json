@@ -1,0 +1,59 @@
+{
+  // 配置文件：$DSH_HOME/request-gateway/config.json（UTF-8；支持 // 与 /* */ 注释，BOM 可忽略）
+  // 只写要改的字段即可，缺的字段用内置默认值。改完热读（下一轮请求生效），只有 gateway.enabled 改了要重启 DSH。
+
+  "gateway": {
+    "enabled": true,                                    // 网关开关：false=插件不拉起网关，改它要重启 DSH
+    "port": 18900,                                      // 网关监听端口（本机回环）；被占用会往后找空闲端口，并把 llm provider 的运行时 baseURL 跟过去
+    "upstream": "https://api.deepseek.com/anthropic",   // 上游模型接口地址
+    "providerLoadMode": "llm-deepseek",                 // 端口变化后要同步运行时 baseURL 的 llm provider：llm-deepseek / auto / 具体条目 id 或包名（如 llm-pi-ai）
+    "providerFallback": false                           // 上面的链路失败时，是否依次尝试其它 llm-* 链路
+  },
+  "stateDir": "",                                       // 网关自己的 state 目录；空=配置文件同目录的 state/
+  "watchdog": {
+    "enabled": true,                                    // 代理守护进程（watchdog）开关
+    "intervalMs": 3000,                                 // 健康检查间隔（毫秒）
+    "failThreshold": 2                                  // 连续失败多少次才重新拉起代理
+  },
+  "hooks": {
+    // 处理器型钩子（有状态）：模块路径或内置 id；默认启用内置的 context-replace 处理器
+    "processors": [
+      {
+        "id": "context-replace",
+        "enabled": true,
+        "config": {
+          // 字段与 dsh-context-replace 的配置同名同义；stateDir 留空=用网关的 stateDir
+          "enabled": true,                              // 替换开关（热改）：false=处理器只透传
+          "passThroughOnError": false,
+          "autoBackup": true,
+          "autoBackupKeep": 3,
+          "baseDir": "",
+          "filenameWithSessionName": true,
+          "extendMatch": false,
+          "tokenMonitor": true,
+          "nudge": true,
+          "rulesFile": "",
+          "rulesApplyMode": "inject",
+          "processRule": "neutral",
+          "globalSettingsFiles": ["$DSH_HOME/AGENTS.md"],
+          "nudgeGrowthThreshold": 50000,
+          "nudgeCooldownMin": 30,
+          "nudgeText": "",
+          "nudgeTextNoBase": "",
+          "sessionsRoot": "",
+          "stateDir": ""
+        }
+      }
+    ],
+    // 规则型钩子（无状态）：在处理器之后执行。enabled=false 的只是示例
+    "rules": [
+      {
+        "id": "drop-time-context-lines",
+        "enabled": false,
+        "type": "drop-lines",
+        "scope": "both",
+        "prefixes": ["Browser time zone for this request:", "Elapsed since the preceding model-visible message:"]
+      }
+    ]
+  }
+}

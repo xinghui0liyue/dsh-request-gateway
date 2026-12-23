@@ -1,0 +1,44 @@
+{
+  "name": "dsh-request-gateway",
+  "version": "0.1.0",
+  "description": "A local request gateway between DeepSeek Harness and the model upstream, with pluggable hooks: declarative request rewrite rules and stateful processor modules (ships a context-replace processor).",
+  "license": "MIT",
+  "keywords": [
+    "deepseek",
+    "dsh",
+    "dsh-plugin",
+    "gateway",
+    "proxy",
+    "request",
+    "context"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xinghui0liyue/dsh-request-gateway.git"
+  },
+  "homepage": "https://github.com/xinghui0liyue/dsh-request-gateway#readme",
+  "bugs": {
+    "url": "https://github.com/xinghui0liyue/dsh-request-gateway/issues"
+  },
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js"
+  },
+  "files": [
+    "lib",
+    "src",
+    "config",
+    "docs",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "test": "node test/run.mjs",
+    "start": "node src/proxy/proxy.mjs --config config/config.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
