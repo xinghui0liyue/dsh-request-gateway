@@ -8,27 +8,25 @@ export const DEFAULTS = {
     enabled: true,
     port: 18900,
     upstream: 'https://api.deepseek.com/anthropic',
-    providerLoadMode: 'llm-deepseek',
-    providerFallback: false,
+    routes: {},
+    syncProviders: true,
   },
   stateDir: '',
   watchdog: { enabled: true, intervalMs: 3000, failThreshold: 2 },
   hooks: {
-    // 处理器型钩子（有状态）：模块路径或内置 id；默认启用内置的 context-replace 处理器
-    processors: [{ id: 'context-replace', enabled: true, config: {} }],
-    // 规则型钩子（无状态、声明式）：见 src/hooks/rules.mjs
-    rules: [],
+    // 处理器型钩子（有状态，node 模块）；网关自身不带业务处理器，由别的插件提供（如 dsh-context-replace）
+    processors: [],
   },
 }
 
 export function mergeConfig(base, over) {
   const out = { ...base, ...(over || {}) }
-  out.gateway = { ...base.gateway, ...((over && over.gateway) || {}) }
+  const og = (over && over.gateway) || {}
+  out.gateway = { ...base.gateway, ...og, routes: { ...(base.gateway.routes || {}), ...(og.routes || {}) } }
   out.watchdog = { ...(base.watchdog || {}), ...((over && over.watchdog) || {}) }
   const oh = (over && over.hooks) || {}
   out.hooks = {
     processors: Array.isArray(oh.processors) ? oh.processors : ((base.hooks && base.hooks.processors) || []),
-    rules: Array.isArray(oh.rules) ? oh.rules : [],
   }
   return out
 }

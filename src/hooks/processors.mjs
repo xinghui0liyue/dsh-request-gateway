@@ -1,17 +1,14 @@
 // 处理器型钩子：有状态的请求处理插件（同进程加载 node 模块）。
 //
 // 配置里 hooks.processors 每项：{ id?, module?, enabled?, config? }
-//   - 没给 module 时按 id 找内置处理器 src/processors/<id>/index.mjs
-//   - 给了 module（相对配置文件目录或绝对路径）就加载那个模块
+//   - module 必有：处理器模块路径（相对配置文件目录或绝对路径）
 // 处理器模块导出 create({ id, config, stateDir, gatewayConfig, log }) → 返回实例对象：
 //   - onRequest({ sid, isCompact, body, headers, config, log }) →
 //       { changed?: true, meta?: {}, skipUsage?: true, respond?: { status, body } }
 //   - onResponse({ sid, usage, status, meta, config, log }) → void
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-
-const HERE = path.dirname(fileURLToPath(import.meta.url))
+import { pathToFileURL } from 'node:url'
 
 export async function loadProcessors({ cfg, configPath, log }) {
   const list = (cfg.hooks && Array.isArray(cfg.hooks.processors)) ? cfg.hooks.processors : []
@@ -21,9 +18,8 @@ export async function loadProcessors({ cfg, configPath, log }) {
     const id = String(item.id || '')
     try {
       let modPath
-      if (item.module) modPath = path.isAbsolute(item.module) ? item.module : path.resolve(path.dirname(configPath), item.module)
-      else if (id) modPath = path.join(HERE, '..', 'processors', id, 'index.mjs')
-      else { log('[hooks] processor 缺少 id/module，跳过'); continue }
+      if (!item.module) { log('[hooks] processor 缺少 module（' + (id || '未给 id') + '），跳过'); continue }
+      modPath = path.isAbsolute(item.module) ? item.module : path.resolve(path.dirname(configPath), item.module)
       if (!fs.existsSync(modPath)) { log('[hooks] processor 模块不存在: ' + modPath); continue }
       const mod = await import(pathToFileURL(modPath).href)
       const factory = mod.create || mod.default

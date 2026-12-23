@@ -1,5 +1,5 @@
 // dsh-request-gateway 代理核心：DSH → 本代理 → 上游模型接口。
-// 每轮请求：解析会话 → 处理器型钩子（onRequest）→ 规则型钩子（drop-tools / drop-lines）→ 发上游。
+// 每轮请求：解析会话 → 处理器型钩子（onRequest）→ 按路由找上游 → 发上游。
 // 响应：SSE 原样透传，同时解析 usage 交给处理器（onResponse）。
 // 本文件只认识「请求/响应」与钩子，不认识上下文替换/base 这些业务。
 import http from 'node:http'
@@ -8,8 +8,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
 import { loadConfig } from '../config/index.mjs'
-import { applyRules } from '../hooks/rules.mjs'
 import { loadProcessors } from '../hooks/processors.mjs'
+import { isMessagesPath, resolveTarget } from './routes.mjs'
 import { parseSession } from './session.mjs'
 
 export const INSTANCE = 'dsh-request-gateway'
@@ -85,7 +85,7 @@ export function createProxyHandler(configPath) {
       res.end(JSON.stringify({ ok: true, instance: INSTANCE, version: VERSION, pid: process.pid }))
       return
     }
-    const isMessages = url.pathname === '/anthropic/v1/messages' || url.pathname === '/v1/messages'
+    const isMessages = isMessagesPath(url.pathname)
     let raw
     try { raw = await readBody(req) } catch (e) {
       res.writeHead(413, { 'content-type': 'application/json' })
@@ -112,11 +112,6 @@ export function createProxyHandler(configPath) {
           if (r && r.meta) Object.assign(meta, r.meta)
           if (r && r.changed) meta.changed = true
         }
-        const rr = applyRules(body, (cfg.hooks && cfg.hooks.rules) || [])
-        if (rr.changed) {
-          meta.changed = true
-          log(cfg.stateDir, '[rules]', rr.summary.join('; '))
-        }
         if (meta.changed) outBuf = Buffer.from(JSON.stringify(body), 'utf8')
       } catch (e) {
         log(cfg.stateDir, '[gateway] request error', String((e && e.message) || e))
@@ -129,9 +124,13 @@ export function createProxyHandler(configPath) {
 function forward(req, res, cfg, url, bodyBuf, meta) {
   let target
   try {
-    const base = String((cfg.gateway && cfg.gateway.upstream) || '').replace(/\/+$/, '')
-    const p = url.pathname.replace(/^\/anthropic(?=\/)/, '')
-    target = new URL(base + p + url.search)
+    const r = resolveTarget(cfg, meta.stateDir || cfg.stateDir, url)
+    if (r.error) {
+      res.writeHead(502, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { type: 'gateway_route_error', message: r.error } }))
+      return
+    }
+    target = r.target
   } catch (e) {
     res.writeHead(502, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: { message: 'bad upstream: ' + e.message } }))

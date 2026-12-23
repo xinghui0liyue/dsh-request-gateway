@@ -5,8 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 import { loadConfig, mergeConfig, DEFAULTS } from '../src/config/index.mjs'
-import { applyRules } from '../src/hooks/rules.mjs'
-import { create as createCR } from '../src/processors/context-replace/index.mjs'
+import { routeIdFor, resolveTarget, readStateRoutes, writeStateRoutes, isMessagesPath } from '../src/proxy/routes.mjs'
+import { planBaseURL, syncRuntimeBaseURL } from '../src/proxy/endpoint.mjs'
 import { createProxyHandler, parseUsageFromStream } from '../src/proxy/proxy.mjs'
 
 const tests = []
@@ -16,11 +16,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // ---------- config ----------
 test('config: defaults + merge + json comments', () => {
-  const c = mergeConfig(DEFAULTS, { gateway: { port: 19000 }, hooks: { rules: [{ id: 'x', type: 'drop-tools', names: ['a'] }] } })
+  const c = mergeConfig(DEFAULTS, { gateway: { port: 19000, routes: { a: 'http://x' } } })
   assert.equal(c.gateway.port, 19000)
   assert.equal(c.gateway.upstream, DEFAULTS.gateway.upstream)
-  assert.equal(c.hooks.processors.length, 1)
-  assert.equal(c.hooks.rules[0].type, 'drop-tools')
+  assert.equal(c.gateway.routes.a, 'http://x')
+  assert.equal(c.hooks.processors.length, 0)
+  assert.equal(c.hooks.rules, undefined)
   const dir = tmpDir('rg-cfg-')
   const p = path.join(dir, 'config.json')
   fs.writeFileSync(p, '{\n  // 注释\n  "gateway": { "port": 18888 } /* 块注释 */\n}\n', 'utf8')
@@ -30,108 +31,89 @@ test('config: defaults + merge + json comments', () => {
   assert.equal(cfg.stateDir, path.join(dir, 'state'))
 })
 
-// ---------- rules ----------
-test('rules: drop-tools removes matching tool entries', () => {
-  const body = { tools: [{ name: 'workflow' }, { name: 'pwsh' }, { name: 'plugin_manager' }] }
-  const r = applyRules(body, [{ id: 'r1', type: 'drop-tools', names: ['workflow', 'plugin_manager'] }])
-  assert.equal(r.changed, true)
-  assert.deepEqual(body.tools.map((t) => t.name), ['pwsh'])
+// ---------- routes ----------
+test('routes: routeIdFor is deterministic and readable', () => {
+  const id1 = routeIdFor('https://api.deepseek.com/anthropic')
+  const id2 = routeIdFor('https://api.deepseek.com/anthropic')
+  const id3 = routeIdFor('https://api.openai.com/v1')
+  assert.equal(id1, id2)
+  assert.notEqual(id1, id3)
+  assert.ok(/^[a-z0-9-]+$/.test(id1), id1)
+  assert.ok(id1.startsWith('api-deepseek-com-'), id1)
 })
 
-test('rules: drop-lines removes matching lines in messages and system', () => {
-  const body = {
-    system: 'keep1\nBrowser time zone for this request: Asia/Shanghai. Interpret.\nkeep2',
-    messages: [
-      { role: 'user', content: 'hello\nElapsed since the preceding model-visible message: 1m 58s.\nworld' },
-      { role: 'user', content: [{ type: 'text', text: 'Browser time zone for this request: X\nreal text' }] },
-    ],
+test('routes: resolveTarget maps /r/<id>, legacy /anthropic and plain paths', () => {
+  const dir = tmpDir('rg-routes-')
+  writeStateRoutes(dir, { 'r1': 'https://up.example.com/anthropic' })
+  const cfg = { gateway: { upstream: 'https://api.deepseek.com/anthropic', routes: { 'hand': 'https://hand.example.com/v1' } }, stateDir: dir }
+  const u = (p) => new URL('http://127.0.0.1:18900' + p)
+  assert.equal(resolveTarget(cfg, dir, u('/r/r1/v1/messages')).target.href, 'https://up.example.com/anthropic/v1/messages')
+  assert.equal(resolveTarget(cfg, dir, u('/r/hand/chat/completions')).target.href, 'https://hand.example.com/v1/chat/completions')
+  assert.equal(resolveTarget(cfg, dir, u('/anthropic/v1/messages')).target.href, 'https://api.deepseek.com/anthropic/v1/messages')
+  assert.equal(resolveTarget(cfg, dir, u('/v1/messages')).target.href, 'https://api.deepseek.com/anthropic/v1/messages')
+  assert.ok(resolveTarget(cfg, dir, u('/r/nope/v1/messages')).error)
+  assert.equal(readStateRoutes(dir).r1, 'https://up.example.com/anthropic')
+})
+
+test('routes: isMessagesPath covers routed and legacy anthropic paths', () => {
+  assert.equal(isMessagesPath('/v1/messages'), true)
+  assert.equal(isMessagesPath('/anthropic/v1/messages'), true)
+  assert.equal(isMessagesPath('/r/abc-123/v1/messages'), true)
+  assert.equal(isMessagesPath('/r/abc-123/chat/completions'), false)
+  assert.equal(isMessagesPath('/r/abc-123/v1/other'), false)
+})
+
+// ---------- endpoint sync ----------
+function fakeEntry(id, config) {
+  return {
+    options: { id, config },
+    lastUpdate: null,
+    update(o) { this.lastUpdate = o; this.options.config = o.config; return Promise.resolve() },
   }
-  const r = applyRules(body, [{ id: 'r2', type: 'drop-lines', prefixes: ['Browser time zone for this request:', 'Elapsed since the preceding model-visible message:'] }])
-  assert.equal(r.changed, true)
-  assert.equal(body.system, 'keep1\nkeep2')
-  assert.equal(body.messages[0].content, 'hello\nworld')
-  assert.equal(body.messages[1].content[0].text, 'real text')
-})
-
-test('rules: enabled=false rule is skipped; unknown type does not throw', () => {
-  const body = { tools: [{ name: 'a' }] }
-  const r1 = applyRules(body, [{ type: 'drop-tools', names: ['a'], enabled: false }])
-  assert.equal(r1.changed, false)
-  assert.equal(body.tools.length, 1)
-  const r2 = applyRules(body, [{ id: 'x', type: 'no-such-type' }])
-  assert.equal(r2.changed, false)
-  assert.ok(r2.summary.length === 1)
-})
-
-// ---------- processor: context-replace ----------
-const MARKER = '<ctxmark p="dsh-context-replace" t="00:00:00">0001</ctxmark>'
-const SID = 's-test-1'
-const TITLE = 'T1'
-const BASE_TEXT = 'BASE TEXT 内容 ' + 'x'.repeat(60)
-
-function prepare() {
-  const root = tmpDir('rg-proc-')
-  const stateDir = path.join(root, 'state'); fs.mkdirSync(stateDir, { recursive: true })
-  const baseDir = path.join(root, 'base'); fs.mkdirSync(baseDir, { recursive: true })
-  const agents = path.join(root, 'AGENTS.md'); fs.writeFileSync(agents, 'GLOBAL RULES TEXT', 'utf8')
-  const baseName = TITLE + '_' + SID + '.md'
-  fs.writeFileSync(path.join(baseDir, baseName), BASE_TEXT, 'utf8')
-  fs.writeFileSync(path.join(baseDir, baseName.replace(/\.md$/, '.meta.json')), JSON.stringify({ marker: MARKER, updatedAt: '2026-12-23T00:00:00.000Z' }), 'utf8')
-  fs.writeFileSync(path.join(stateDir, 'sessions.json'), JSON.stringify({ [SID]: { title: TITLE, cwd: root } }), 'utf8')
-  const procConf = { baseDir, globalSettingsFiles: [agents], tokenMonitor: false, nudge: false, stateDir, sessionsRoot: path.join(root, 'nosessions') }
-  return { root, stateDir, baseDir, agents, procConf }
 }
 
-test('processor context-replace: replaces messages before marker, keeps tail, tags it', async () => {
-  const p1 = prepare()
-  const proc = createCR({ id: 'context-replace', config: p1.procConf, stateDir: path.join(p1.root, 'gwstate'), gatewayConfig: {} })
-  const body = { messages: [{ role: 'user', content: 'hello ' + MARKER + ' world' }] }
-  const r = await proc.onRequest({ sid: SID, isCompact: false, body })
-  assert.equal(r.changed, true)
-  assert.equal(body.messages.length, 2)
-  assert.equal(body.messages[0].role, 'user')
-  const first = body.messages[0].content.map((b) => b.text).join('\n')
-  assert.ok(first.includes('GLOBAL RULES TEXT'))
-  assert.ok(first.includes(BASE_TEXT))
-  const tail = JSON.stringify(body.messages[1])
-  assert.ok(tail.includes('ctxmark') && tail.includes('hello') && tail.includes('world'))
-  assert.ok(fs.existsSync(path.join(p1.stateDir, 'tags', SID + '.json')))
+test('endpoint: external baseURLs become /r/<id> routes; loopback only follows port', () => {
+  const dir = tmpDir('rg-ep-')
+  const stateDir = path.join(dir, 'state')
+  const deepseek = fakeEntry('llm-deepseek', { baseURL: 'https://api.deepseek.com/anthropic', apiKey: 'k' })
+  const piai = fakeEntry('llm-pi-ai', { providers: { tokens: { baseURL: 'https://api.tokens-anywhere.cn/v1' }, local: { baseURL: 'http://127.0.0.1:18900/anthropic' } } })
+  const loader = { entries: () => [deepseek, piai] }
+  const s = syncRuntimeBaseURL(loader, 19001, { stateDir })
+  assert.equal(s.ok, true)
+  assert.equal(s.failures.length, 0)
+  assert.equal(s.results.length, 3)
+
+  const dsId = routeIdFor('https://api.deepseek.com/anthropic')
+  assert.equal(deepseek.options.config.baseURL, 'http://127.0.0.1:19001/r/' + dsId)
+  assert.equal(piai.options.config.providers.local.baseURL, 'http://127.0.0.1:19001/anthropic')
+  const tkId = routeIdFor('https://api.tokens-anywhere.cn/v1')
+  assert.equal(piai.options.config.providers.tokens.baseURL, 'http://127.0.0.1:19001/r/' + tkId)
+
+  const routes = readStateRoutes(stateDir)
+  assert.equal(routes[dsId], 'https://api.deepseek.com/anthropic')
+  assert.equal(routes[tkId], 'https://api.tokens-anywhere.cn/v1')
+
+  // 再同步（同端口）：已是本机入口，不再改
+  const s2 = syncRuntimeBaseURL(loader, 19001, { stateDir })
+  assert.equal(s2.ok, true)
+  assert.equal(s2.changed, false)
+
+  // 换端口：回环入口跟新端口
+  const s3 = syncRuntimeBaseURL(loader, 19002, { stateDir })
+  assert.equal(s3.ok, true)
+  assert.equal(deepseek.options.config.baseURL, 'http://127.0.0.1:19002/r/' + dsId)
+  assert.equal(piai.options.config.providers.local.baseURL, 'http://127.0.0.1:19002/anthropic')
 })
 
-test('processor context-replace: missing marker -> respond 400 (passThrough false)', async () => {
-  const p1 = prepare()
-  const proc = createCR({ id: 'context-replace', config: p1.procConf, stateDir: path.join(p1.root, 'gwstate'), gatewayConfig: {} })
-  const body = { messages: [{ role: 'user', content: 'no marker here' }] }
-  const r = await proc.onRequest({ sid: SID, isCompact: false, body })
-  assert.equal(r.respond.status, 400)
-  assert.equal(r.respond.body.error.type, 'context_replace_error')
-})
-
-test('processor context-replace: passThroughOnError true -> no respond', async () => {
-  const p1 = prepare()
-  const proc = createCR({ id: 'context-replace', config: { ...p1.procConf, passThroughOnError: true }, stateDir: path.join(p1.root, 'gwstate'), gatewayConfig: {} })
-  const body = { messages: [{ role: 'user', content: 'no marker here' }] }
-  const r = await proc.onRequest({ sid: SID, isCompact: false, body })
-  assert.equal(r.respond, undefined)
-  assert.equal(r.changed, false)
-})
-
-test('processor context-replace: disabled -> untouched', async () => {
-  const p1 = prepare()
-  const proc = createCR({ id: 'context-replace', config: { ...p1.procConf, enabled: false }, stateDir: path.join(p1.root, 'gwstate'), gatewayConfig: {} })
-  const body = { messages: [{ role: 'user', content: 'hello ' + MARKER }] }
-  const r = await proc.onRequest({ sid: SID, isCompact: false, body })
-  assert.equal(r.changed, false)
-  assert.equal(body.messages.length, 1)
-})
-
-test('processor context-replace: isCompact and missing sid are skipped', async () => {
-  const p1 = prepare()
-  const proc = createCR({ id: 'context-replace', config: p1.procConf, stateDir: path.join(p1.root, 'gwstate'), gatewayConfig: {} })
-  let body = { messages: [{ role: 'user', content: 'hello ' + MARKER }] }
-  assert.equal((await proc.onRequest({ sid: SID, isCompact: true, body })).changed, false)
-  body = { messages: [{ role: 'user', content: 'hello ' + MARKER }] }
-  assert.equal((await proc.onRequest({ sid: '', isCompact: false, body })).changed, false)
+test('endpoint: no llm entries / bad baseURL', () => {
+  const none = syncRuntimeBaseURL({ entries: () => [] }, 19001, {})
+  assert.equal(none.ok, false)
+  assert.equal(none.reason, 'no-entry')
+  const bad = fakeEntry('llm-x', { baseURL: 'not a url' })
+  const s = syncRuntimeBaseURL({ entries: () => [bad] }, 19001, {})
+  assert.equal(s.ok, false)
+  assert.equal(s.failures[0].reason, 'bad-baseurl')
+  assert.equal(planBaseURL('not a url', 1).ok, false)
 })
 
 // ---------- usage parse ----------
@@ -146,14 +128,31 @@ test('parseUsageFromStream: anthropic json + sse', () => {
 })
 
 // ---------- proxy e2e ----------
-test('proxy e2e: processor + rules rewrite the request; usage triggers onResponse', async () => {
-  const p1 = prepare()
-  const upstreamBodies = []
+test('proxy e2e: processor module rewrites request; /r/<id> route forwards to its upstream; usage -> onResponse', async () => {
+  const dir = tmpDir('rg-gw-')
+  const stateDir = path.join(dir, 'state'); fs.mkdirSync(stateDir, { recursive: true })
+  const modPath = path.join(dir, 'hook.mjs')
+  fs.writeFileSync(modPath, `
+export function create({ config }) {
+  return {
+    onRequest({ body }) {
+      body.messages.push({ role: 'user', content: config.inject || 'INJECTED' })
+      return { changed: true, meta: { fromHook: config.name || 'h' } }
+    },
+    onResponse({ usage, meta }) {
+      globalThis.__gwTest = globalThis.__gwTest || []
+      globalThis.__gwTest.push({ usage, meta })
+    },
+  }
+}
+`, 'utf8')
+
+  const seen = []
   const up = http.createServer((req, res) => {
     const chunks = []
     req.on('data', (c) => chunks.push(c))
     req.on('end', () => {
-      upstreamBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      seen.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, usage: { input_tokens: 1200, cache_read_input_tokens: 300, output_tokens: 42 } }))
     })
@@ -161,42 +160,52 @@ test('proxy e2e: processor + rules rewrite the request; usage triggers onRespons
   await new Promise((r) => up.listen(0, '127.0.0.1', r))
   const upPort = up.address().port
 
-  const gwState = path.join(p1.root, 'gwstate')
   const cfg = {
-    gateway: { port: 0, upstream: 'http://127.0.0.1:' + upPort },
-    stateDir: gwState,
-    hooks: {
-      processors: [{ id: 'context-replace', enabled: true, config: p1.procConf }],
-      rules: [{ id: 'drop-workflow', type: 'drop-tools', names: ['workflow'] }],
+    gateway: {
+      port: 0,
+      upstream: 'http://127.0.0.1:' + upPort + '/legacy',
+      routes: { 'test-route': 'http://127.0.0.1:' + upPort + '/anthropic' },
     },
+    stateDir,
+    hooks: { processors: [{ id: 'test-hook', module: modPath, enabled: true, config: { inject: 'INJECTED-LINE', name: 'h1' } }] },
   }
-  const cfgPath = path.join(p1.root, 'config.json')
+  const cfgPath = path.join(dir, 'config.json')
   fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8')
   const server = http.createServer(createProxyHandler(cfgPath))
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const port = server.address().port
 
-  const body = { model: 'deepseek-flash', messages: [{ role: 'user', content: 'hello ' + MARKER }], tools: [{ name: 'workflow' }, { name: 'pwsh' }] }
-  const resp = await fetch('http://127.0.0.1:' + port + '/v1/messages', {
+  globalThis.__gwTest = []
+  const body = { model: 'deepseek-flash', messages: [{ role: 'user', content: 'hello' }] }
+  const resp = await fetch('http://127.0.0.1:' + port + '/r/test-route/v1/messages', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-deepseek-harness-session-id': SID },
+    headers: { 'content-type': 'application/json', 'x-deepseek-harness-session-id': 's-test-1' },
     body: JSON.stringify(body),
   })
   assert.equal(resp.status, 200)
   const j = await resp.json()
   assert.equal(j.usage.input_tokens, 1200)
 
-  assert.equal(upstreamBodies.length, 1)
-  const ub = upstreamBodies[0]
-  assert.deepEqual(ub.tools.map((t) => t.name), ['pwsh'])
-  const text = JSON.stringify(ub.messages)
-  assert.ok(text.includes('GLOBAL RULES TEXT'))
-  assert.ok(text.includes(BASE_TEXT))
-  assert.ok(text.includes('hello'))
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].url, '/anthropic/v1/messages')
+  assert.equal(seen[0].body.messages.length, 2)
+  assert.equal(seen[0].body.messages[1].content, 'INJECTED-LINE')
 
-  await sleep(300)
-  const tok = JSON.parse(fs.readFileSync(path.join(p1.stateDir, 'tokens.json'), 'utf8'))
-  assert.ok(tok[SID] && tok[SID].lastInputTokens === 1500, 'usage recorded: ' + JSON.stringify(tok))
+  await sleep(200)
+  assert.equal(globalThis.__gwTest.length, 1)
+  assert.equal(globalThis.__gwTest[0].usage.input, 1500)
+  assert.equal(globalThis.__gwTest[0].meta.fromHook, 'h1')
+
+  // 旧式 /anthropic 入口 → gateway.upstream（剥 /anthropic 前缀）
+  const r2 = await fetch('http://127.0.0.1:' + port + '/anthropic/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  assert.equal(r2.status, 200)
+  assert.equal(seen[1].url, '/legacy/v1/messages')
+
+  // 未知路由 → 502
+  const r3 = await fetch('http://127.0.0.1:' + port + '/r/unknown-xyz/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  assert.equal(r3.status, 502)
+  const e3 = await r3.json()
+  assert.equal(e3.error.type, 'gateway_route_error')
 
   await new Promise((r) => server.close(r))
   await new Promise((r) => up.close(r))
