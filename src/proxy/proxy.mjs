@@ -36,11 +36,14 @@ function readBody(req, limit = 128 * 1024 * 1024) {
 export function parseUsageFromStream(buf, contentType) {
   const text = buf.toString('utf8')
   let input = 0, output = 0
+  let detail = null
   const take = (u) => {
     if (!u || typeof u !== 'object') return
     if (u.input_tokens !== undefined || u.cache_read_input_tokens !== undefined || u.cache_creation_input_tokens !== undefined) {
       const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
-      input = Math.max(input, n(u.input_tokens) + n(u.cache_read_input_tokens) + n(u.cache_creation_input_tokens))
+      const tot = n(u.input_tokens) + n(u.cache_read_input_tokens) + n(u.cache_creation_input_tokens)
+      if (tot >= input) detail = { in: n(u.input_tokens), read: n(u.cache_read_input_tokens), create: n(u.cache_creation_input_tokens) }
+      input = Math.max(input, tot)
     }
     if (Number.isFinite(Number(u.output_tokens))) output = Math.max(output, Number(u.output_tokens))
   }
@@ -55,7 +58,7 @@ export function parseUsageFromStream(buf, contentType) {
       try { const j = JSON.parse(payload); take(j.usage); if (j.message) take(j.message.usage) } catch {}
     }
   }
-  return { input, output }
+  return { input, output, detail }
 }
 
 export function createProxyHandler(configPath) {
@@ -160,6 +163,7 @@ function forward(req, res, cfg, url, bodyBuf, meta) {
         try {
           const u = parseUsageFromStream(Buffer.concat(chunks), upRes.headers['content-type'] || '')
           if (u.input > 0) {
+            log(meta.stateDir, '[usage-raw]', JSON.stringify(u.detail || {}), 'in=' + u.input, 'out=' + u.output)
             for (const p of (meta.processors || [])) {
               if (typeof p.onResponse !== 'function') continue
               try { p.onResponse({ sid: meta.sid, usage: u, status: upRes.statusCode, meta }) } catch (e) { log(meta.stateDir, '[hooks] onResponse error', String((e && e.message) || e)) }
