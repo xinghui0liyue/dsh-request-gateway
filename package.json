@@ -29,7 +29,6 @@
     "lib",
     "src",
     "config",
-    "docs",
     "cordis.patch.yml"
   ],
   "scripts": {
